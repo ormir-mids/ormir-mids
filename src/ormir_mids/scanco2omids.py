@@ -116,6 +116,8 @@ def convert_scanco_to_ormirmids(
     concat_list = []
 
     # ! First issue: load_dicom are unaware of the file format of the files within inputDir. How do we check if DICOM or AIM/ISQ/etc?
+    # RECURSIVE is ignored: each AIM/ISQ is a full 3D volume, so recursion would only batch-convert a study tree.
+    # That would need per-folder loading (memory) and sessions/series numbers (file names would collide).
     # if RECURSIVE:
     #     med_volume_list = load_dicom_with_subfolders(inputDir)
     # else:
@@ -124,10 +126,6 @@ def convert_scanco_to_ormirmids(
     med_volume_list = load_scanco(inputDir)
 
     print("Data loaded")
-    
-    # ! Second issue: AIM/ISQ files do not have the same header structure as DICOM files, so they need to be handled differently;
-    # ! or assume a basic set of dicom tags and write a fake dicom header for the MedicalVolume object.
-    # TODO: continue from here (POS, 01.07.2026)
 
     multiseries_config = None
     multiseries_volumes = {}
@@ -377,10 +375,10 @@ def main():
     # args = parser.parse_args()
 
     input_folder = os.path.abspath(
-        r"C:\Users\ADMIN\Documents\02_PROJECTS\ORMIR\test_compatibility\raw_data\test_header"
+        r"C:\Users\ADMIN\OneDrive - Universitaet Bern\Dokumente\02_PROJECTS\ORMIR\test_compatibility\raw_data\00001636"
     )
     output_folder = os.path.abspath(
-        r"C:\Users\ADMIN\Documents\02_PROJECTS\ORMIR\test_compatibility\output"
+        r"C:\Users\ADMIN\OneDrive - Universitaet Bern\Dokumente\02_PROJECTS\ORMIR\test_compatibility\output"
     )
     anonymize = "anon"
     recursive = False

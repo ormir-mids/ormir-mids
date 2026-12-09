@@ -1,6 +1,7 @@
 import copy
 import itertools
 import operator
+import pathlib
 import sys
 from collections import OrderedDict
 
@@ -693,12 +694,64 @@ dicom_volume_to_bids = dicom_volume_to_mids
 
 
 def scanco_volume_to_mids(sitk_image, path):
-    base_volume = MedicalVolume.from_sitk(sitk_image)
+    """
+    Converts a SimpleITK image read from a Scanco AIM/ISQ file to an ORMIR-MIDS medical volume, with a
+    DICOM-like header built from the Scanco metadata, so the CT converters treat it like Scanco DICOM.
+    Parameters:
+        sitk_image (SimpleITK.Image): the image, with the Scanco header as metadata
+        path (str): the path of the Scanco file
+
+    Returns:
+        MedicalVolume: the ORMIR-MIDS medical volume
+    """
+    # copy: a view would point to freed memory once sitk_image is released
+    base_volume = MedicalVolume.from_sitk(sitk_image, copy=True)
     medical_volume = MedicalVolume(base_volume.volume, base_volume.affine)  # re-wrap as OMidsMedVolume
     setattr(medical_volume, "path", path)
     # TODO: delete print statements at the end of development phase
     for k in sitk_image.GetMetaDataKeys():
         print(k, "=", sitk_image.GetMetaData(k))
+
+    def _meta(key, default):
+        return sitk_image.GetMetaData(key).strip() if sitk_image.HasMetaDataKey(key) else default
+
+    energy = float(_meta("Energy", 0))  # kV
+    # Masks and segmentations record no acquisition: Energy and NumberOfProjections are both 0
+    is_derived = energy == 0 and int(_meta("NumberOfProjections", 0)) == 0
+
+    raw_header = {
+        "00080008": {"vr": "CS", "Value": ["DERIVED", "SECONDARY"] if is_derived else ["ORIGINAL", "PRIMARY"]},  # ImageType
+        "00080060": {"vr": "CS", "Value": ["CT"]},  # Modality
+        "00080070": {"vr": "LO", "Value": ["SCANCO Medical"]},  # Manufacturer
+        "0008103E": {"vr": "LO", "Value": [pathlib.Path(path).stem]},  # SeriesDescription: file name
+        "00100010": {"vr": "PN", "Value": [{"Alphabetic": _meta("PatientName", "")}]},  # PatientName
+        "00200011": {"vr": "IS", "Value": [int(_meta("MeasurementIndex", 0))]},  # SeriesNumber
+    }
+    if not is_derived:  # acquisition and calibration describe the image itself only
+        mu_scaling = float(_meta("MuScaling", 1))
+        density_slope = float(_meta("RescaleSlope", 1))  # Scanco density slope, per unit of mu
+        density_intercept = float(_meta("RescaleIntercept", 0))
+        sample_time = float(_meta("SampleTime", 0))  # ms
+        intensity = float(_meta("Intensity", 0))  # mA
+        raw_header.update({
+            "00180060": {"vr": "DS", "Value": [energy]},  # KVP
+            "00181150": {"vr": "IS", "Value": [int(round(sample_time))]},  # ExposureTime (ms)
+            "00181153": {"vr": "IS", "Value": [int(round(intensity * sample_time))]},  # ExposureInuAs (mA x ms = uAs)
+            "00181210": {"vr": "SH", "Value": [_meta("ReconstructionAlg", "")]},  # ConvolutionKernel
+            # DICOM rescale applies to stored values: density = stored * slope / MuScaling + intercept
+            "00281052": {"vr": "DS", "Value": [density_intercept]},  # RescaleIntercept
+            "00281053": {"vr": "DS", "Value": [density_slope / mu_scaling]},  # RescaleSlope
+            "00291000": {"vr": "DS", "Value": [mu_scaling]},  # Scanco MuScaling
+            "00291004": {"vr": "DS", "Value": [density_slope]},  # Scanco density slope
+            "00291005": {"vr": "DS", "Value": [density_intercept]},  # Scanco density intercept
+            "00291006": {"vr": "DS", "Value": [float(_meta("MuWater", 0))]},  # Scanco MuWater
+        })
+
+    omids_dict, patient_dict, raw_header_dict = separate_headers(raw_header)
+    setattr(medical_volume, "omids_header", omids_dict)
+    setattr(medical_volume, "bids_header", omids_dict)  # for compatibility
+    setattr(medical_volume, "patient_header", patient_dict)
+    setattr(medical_volume, "extra_header", raw_header_dict)
     return medical_volume
 
 scanco_volume_to_bids = scanco_volume_to_mids

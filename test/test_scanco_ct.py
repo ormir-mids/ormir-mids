@@ -76,28 +76,29 @@ def test_download(downloaded_data):
 def test_convert(converted_data):
     """Test that conversion created the expected directory"""
     assert (
-        converted_data / 'sub-anon' / "ct"
-    ).exists(), f"Missing ct directory. Available directories: {list(converted_data.iterdir())}"
+        converted_data / 'sub-anon' / "xctii"
+    ).exists(), f"Missing xctii directory. Available directories: {list(converted_data.iterdir())}"
 
 
 def test_json(converted_data):
     """Test the JSON metadata"""
-    omids_dir = converted_data / 'sub-anon' / "ct"
+    omids_dir = converted_data / 'sub-anon' / "xctii"
     assert (
-        omids_dir / "sub-anon_hrpqct.json"
+        omids_dir / "sub-anon_xctii.json"
     ).exists(), f"JSON file not found. Directory contents: {list(omids_dir.iterdir())}"
 
     # Check manufacturer and modality
-    with open(omids_dir / "sub-anon_hrpqct.json", "r") as f:
+    with open(omids_dir / "sub-anon_xctii.json", "r") as f:
         data = json.load(f)
     assert data["Manufacturer"] == "SCANCO Medical"
     assert data["Modality"] == "CT"
+    assert data["ImageType"] == "ORIGINAL"
 
 
 def test_nii(converted_data):
     """Test the NIfTI file"""
-    omids_dir = converted_data / 'sub-anon' / "ct"
-    nii_file = omids_dir / "sub-anon_hrpqct.nii.gz"
+    omids_dir = converted_data / 'sub-anon' / "xctii"
+    nii_file = omids_dir / "sub-anon_xctii.nii.gz"
     assert (
         nii_file.exists()
     ), f"NIfTI file not found. Directory contents: {list(omids_dir.iterdir())}"
