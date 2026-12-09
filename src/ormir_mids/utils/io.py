@@ -19,7 +19,7 @@ def load_dicom(path, group_by = None):
     Returns:
         MedicalVolume with muscle-bids headers
     """
-    dicom_reader = DicomReader(num_workers=0, group_by='SeriesInstanceUID', ignore_ext=True)
+    dicom_reader = DicomReader(num_workers=0, group_by=['SeriesInstanceUID', 'ImageOrientationPatient'], sort_by='InstanceNumber', ignore_ext=True)
     volume_list = dicom_reader.load(path)
     out = []
     for medical_volume in volume_list:
@@ -66,7 +66,8 @@ def load_dicom_with_subfolders(path):
     def _read_dicom_recursive(rootdir):
         try:
             output_list = dicom_reader.load(rootdir)
-        except (FileNotFoundError, KeyError):
+        except (FileNotFoundError, KeyError, ValueError) as e:
+            print(f"Warning: Could not load DICOM from {rootdir}: {type(e).__name__}: {e}")
             output_list = []
         for element in output_list:
             setattr(element, 'path', rootdir)
