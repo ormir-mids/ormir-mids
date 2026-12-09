@@ -8,7 +8,7 @@ from voxel import DicomReader, DicomWriter, NiftiReader, NiftiWriter
 
 from ..utils import headers
 
-from ormir_xct.core.util.file_reader import file_reader
+# Scanco files read by load_scanco: image volumes only
 SCANCO_EXTENSIONS = (".aim", ".isq")
 
 
@@ -46,18 +46,26 @@ def load_dicom(path, group_by = None):
 
 def load_scanco(path, group_by=None):
     """
-    Loads all scanco files in a folder.
+    Loads all Scanco AIM and ISQ files in a folder (not in its subfolders).
+
+    Parameters:
+        path (str or pathlib.Path): Path to the folder
+        group_by (str): If not None, group the volumes by the specified header
+
+    Returns:
+        list: MedicalVolumes with ORMIR-MIDS headers, sorted by file name
     """
+    from .scanco import scanco_volume_to_mids  # imported here: scanco imports this module
+
+    # VMS version suffixes (e.g. "scan.AIM;3") are read in place
     scanco_files = sorted(
-        os.path.join(path, f)
-        for f in os.listdir(path)
-        if f.lower().endswith(SCANCO_EXTENSIONS)
+        f for f in Path(path).iterdir()
+        if f.is_file() and f.suffix.lower().split(";", 1)[0] in SCANCO_EXTENSIONS
     )
 
     out = []
     for scanco_file in scanco_files:
-        sitk_image = file_reader(scanco_file)
-        new_volume = headers.scanco_volume_to_mids(sitk_image, scanco_file)
+        new_volume = scanco_volume_to_mids(scanco_file)
         if group_by is not None:
             new_volume = headers.group(new_volume, group_by)
         out.append(new_volume)

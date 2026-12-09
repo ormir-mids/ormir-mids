@@ -53,6 +53,36 @@ _XCT_MAX_BINNING = 4  # native voxel size and up to 4x larger (e.g. 121.4 um = 2
 # Tokens in the AIM file name of the derived images (masks, segmentations) that are converted
 _SCANCO_DERIVED_TOKENS = ('CORT_MASK', 'TRAB_MASK', 'SEG')
 
+_NOT_AVAILABLE = 'n/a'  # ORMIR-MIDS marker of a missing value
+
+# Main JSON fields of the HR-pQCT images and the DICOM tag each one comes from, in DICOM units
+_XCT_JSON_FIELDS = {
+    'KVP': '00180060',
+    'ExposureTime': '00181150',
+    'XRayEnergy': '00180060',  # kV
+    'XRayExposureTime': '00181150',  # ms
+    'XRayExposure': '00181153',  # uAs
+    'ConvolutionKernel': '00181210',
+    # stored values -> HU
+    'RescaleIntercept': '00281052',
+    'RescaleSlope': '00281053',
+    # stored values -> BMD (mg HA/ccm): stored x ScancoDensitySlope / ScancoMuScaling + ScancoDensityIntercept
+    'ScancoMuScaling': '00291000',
+    'ScancoDensitySlope': '00291004',
+    'ScancoDensityIntercept': '00291005',
+    'ScancoMuWater': '00291006',
+}
+
+
+def _raw_value_or_na(med_volume: MedicalVolume, tag: str):
+    """
+    Get the value of a DICOM tag, or 'n/a' if the volume does not have it (e.g. the acquisition of a mask).
+    """
+    try:
+        return get_raw_tag_value(med_volume, tag)[0]
+    except (KeyError, IndexError, TypeError):
+        return _NOT_AVAILABLE
+
 
 def _get_xct_generation(med_volume: MedicalVolume):
     """
@@ -300,30 +330,13 @@ class _XCTConverter(Converter):
 
     @classmethod
     def convert_dataset(cls, med_volume: MedicalVolume):
-        if cls._derived_token is not None:
-            med_volume.omids_header["ImageType"] = "DERIVED"
-            return med_volume
-
-        med_volume.omids_header["ImageType"] = "ORIGINAL"
-
-        indices = _get_image_indices(med_volume)
-        # med_volume = slice_volume_3d(med_volume, indices[cls._generation])
-
-        # Standard DICOM tags
+        # Images and derived images get the same fields: a mask has no acquisition ('n/a') and identity
+        # calibrations (slope 1, intercept 0), so its labels keep their values
+        med_volume.omids_header["ImageType"] = "ORIGINAL" if cls._derived_token is None else "DERIVED"
         med_volume.omids_header["Modality"] = get_modality(med_volume)
-        med_volume.omids_header["XRayEnergy"] = get_raw_tag_value(med_volume, "00180060")[0]  # U peak (kV)
-        med_volume.omids_header["XRayExposureTime"] = get_raw_tag_value(med_volume, "00181150")[0]  # ms
-        med_volume.omids_header["XRayExposure"] = get_raw_tag_value(med_volume, "00181153")[0]  # μAs
-        med_volume.omids_header["ConvolutionKernel"] = get_raw_tag_value(med_volume, "00181210")[0]
-
-        # SCANCO rescale tags --> needed to calibrate image to BMD
-        med_volume.omids_header["RescaleIntercept"] = get_raw_tag_value(med_volume, "00281052")[0]
-        med_volume.omids_header["RescaleSlope"] = get_raw_tag_value(med_volume, "00281053")[0]
-        med_volume.omids_header["ScancoMuScaling"] = get_raw_tag_value(med_volume, "00291000")[0]  # (0029,1000) scaling info
-        med_volume.omids_header["ScancoDensitySlope"] = get_raw_tag_value(med_volume, "00291004")[0]  # (0029,1004) density slope
-        med_volume.omids_header["ScancoDensityIntercept"] = get_raw_tag_value(med_volume, "00291005")[0]  # (0029,1005) density intercept
-        med_volume.omids_header["ScancoMuWater"] = get_raw_tag_value(med_volume, "00291006")[0]  # (0029,1006) density factor
-
+        # all read before any is written: a written 'n/a' would be read back as ['n', 'a'] (split at '/')
+        fields = {name: _raw_value_or_na(med_volume, tag) for name, tag in _XCT_JSON_FIELDS.items()}
+        med_volume.omids_header.update(fields)
         return med_volume
 
 CTConverterRoot.set_parent(RootConverter)

@@ -1,36 +1,41 @@
 """Offline tests of the Scanco AIM/ISQ path: header mapping, generation folders and derived images."""
 import json
+from unittest import mock
 
 import numpy as np
 import pytest
-import SimpleITK as sitk
+from py_aimio import dict_to_log
 
 import ormir_mids.scanco2omids as scanco2omids
 from ormir_mids.converters.ct import ScancoConverter
-from ormir_mids.utils.headers import scanco_volume_to_mids
+from ormir_mids.utils.scanco import scanco_volume_to_mids
 
-# Metadata as ormir_xct's file_reader passes it on (strings), from a real XtremeCT II AIM
-ORIGINAL_META = {
-    "Energy": "68.0", "Intensity": "1.47", "SampleTime": "43.0", "NumberOfProjections": "900",
-    "MuScaling": "8192.0", "MuWater": "0.2422", "RescaleSlope": "1593.59302",
-    "RescaleIntercept": "-390.541992", "ReconstructionAlg": "3",
-    "MeasurementIndex": "1636", "PatientName": "158546",
+# Processing logs as aimio-py parses them, from the AIMs of one real XtremeCT II measurement
+ORIGINAL_LOG = {
+    "Patient Name": 158546, "Index Patient": 183, "Index Measurement": 1636, "Site": 38,
+    "Scanner ID": 3413, "Scanner type": 9, "Position Slice 1 [um]": 152599, "No. samples": 2304,
+    "No. projections per 180": 900, "Scan Distance [um]": 139852, "Integration time [us]": 43000,
+    "Reconstruction-Alg.": 3, "Energy [V]": 68000, "Intensity [uA]": 1470, "Mu_Scaling": 8192,
+    "Calibration Data": "68kVp, BH: 200 mg HA/ccm, Scaling 8192", "Calib. default unit type": "2 (Density)",
+    "Density: unit": "mg HA/ccm", "Density: slope": 1593.59302, "Density: intercept": -390.541992,
+    "HU: mu water": 0.2422,
 }
-DERIVED_META = {
-    "Energy": "0.0", "Intensity": "0.0", "SampleTime": "0.0", "NumberOfProjections": "0",
-    "MuScaling": "1.0", "MuWater": "0.7032999992370605", "RescaleSlope": "1.0",
-    "RescaleIntercept": "0.0", "ReconstructionAlg": "0",
-    "MeasurementIndex": "1636", "PatientName": "158546",
+DERIVED_LOG = {
+    "Patient Name": 158546, "Index Patient": 183, "Index Measurement": 1636, "Mu_Scaling": 1, "Scanner ID": 3413,
 }
 
 
-def _make_volume(file_name, voxel_size_mm, meta, values):
-    array = np.random.default_rng(0).choice(values, size=(4, 5, 6)).astype(np.int16)
-    image = sitk.GetImageFromArray(array)
-    image.SetSpacing((voxel_size_mm,) * 3)
-    for key, value in meta.items():
-        image.SetMetaData(key, value)
-    return scanco_volume_to_mids(image, f"/data/00001636/{file_name}"), array
+def _make_volume(file_name, voxel_size_mm, log, values):
+    array = np.random.default_rng(0).choice(values, size=(4, 5, 6)).astype(np.int16)  # (z, y, x)
+    meta = {
+        "processing_log": dict(log),
+        "spacing": (voxel_size_mm,) * 3,
+        "origin": (0.0, 0.0, 0.0),
+        "direction": (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0),
+    }
+    with mock.patch("ormir_mids.utils.scanco.read_scanco_file", return_value=(array, meta)), \
+            mock.patch("ormir_mids.utils.scanco.image_info", return_value={"processing_log": dict_to_log(log)}):
+        return scanco_volume_to_mids(f"/data/00001636/{file_name}"), array
 
 
 def _writers(med_volume):
@@ -46,40 +51,49 @@ def _writers(med_volume):
     (0.1, "hrpqct"), (0.07, "hrpqct"),
 ])
 def test_original_folder_from_voxel_size(voxel_size, folder):
-    med_volume, _ = _make_volume("C0001592_UNCOMP.AIM", voxel_size, ORIGINAL_META, [-100, 2000])
+    med_volume, _ = _make_volume("C0001592_UNCOMP.AIM", voxel_size, ORIGINAL_LOG, [-100, 2000])
     (writer,) = _writers(med_volume)
     assert writer.get_directory() == folder
     assert writer.get_file_name("anon") == f"sub-anon_{folder}"
     header = writer.convert_dataset(med_volume).omids_header
     assert header["ImageType"] == "ORIGINAL"
     assert header["XRayEnergy"] == 68.0
-    assert header["RescaleSlope"] == pytest.approx(1593.59302 / 8192)
+    # HU as in Scanco DICOM; BMD through the Scanco density fields
+    assert header["RescaleSlope"] == pytest.approx(1000 / (8192 * 0.2422))
+    assert header["RescaleIntercept"] == -1000.0
+    assert header["ScancoDensitySlope"] == pytest.approx(1593.59302)
 
 
 @pytest.mark.parametrize("token, desc", [("CORT_MASK", "cortmask"), ("TRAB_MASK", "trabmask"), ("SEG", "seg")])
 def test_derived_named_from_aim_name(token, desc):
-    med_volume, array = _make_volume(f"C0001592_{token}_UNCOMP.AIM", 0.0607, DERIVED_META, [0, 126, 127])
+    med_volume, array = _make_volume(f"C0001592_{token}_UNCOMP.AIM", 0.0607, DERIVED_LOG, [0, 126, 127])
     (writer,) = _writers(med_volume)
     assert writer.get_file_name("anon") == f"sub-anon_desc-{desc}_xctii"
     converted = writer.convert_dataset(med_volume)
-    assert converted.omids_header["ImageType"] == "DERIVED"
-    assert "XRayEnergy" not in converted.omids_header
+    header = converted.omids_header
+    assert header["ImageType"] == "DERIVED"
+    # no acquisition, identity calibrations: the labels keep their values in HU and BMD
+    for name in ("KVP", "ExposureTime", "XRayEnergy", "XRayExposureTime", "XRayExposure", "ConvolutionKernel",
+                 "ScancoMuWater"):
+        assert header[name] == "n/a", name
+    assert (header["RescaleSlope"], header["RescaleIntercept"]) == (1.0, 0.0)
+    assert (header["ScancoMuScaling"], header["ScancoDensitySlope"], header["ScancoDensityIntercept"]) == (1, 1.0, 0.0)
     np.testing.assert_array_equal(np.sort(converted.volume, axis=None), np.sort(array, axis=None))
 
 
 def test_unknown_derived_aim_is_not_converted():
-    med_volume, _ = _make_volume("C0001592_GOBJ_UNCOMP.AIM", 0.0607, DERIVED_META, [0, 127])
+    med_volume, _ = _make_volume("C0001592_GOBJ_UNCOMP.AIM", 0.0607, DERIVED_LOG, [0, 127])
     assert _writers(med_volume) == []
 
 
 def test_all_images_in_one_folder(tmp_path, monkeypatch):
     volumes = [
-        _make_volume(f"C0001592_{name}.AIM", 0.0607, meta, values)[0]
-        for name, meta, values in [
-            ("CORT_MASK_UNCOMP", DERIVED_META, [0, 127]),
-            ("SEG_UNCOMP", DERIVED_META, [0, 126, 127]),
-            ("TRAB_MASK_UNCOMP", DERIVED_META, [0, 127]),
-            ("UNCOMP", ORIGINAL_META, [-100, 2000]),
+        _make_volume(f"C0001592_{name}.AIM", 0.0607, log, values)[0]
+        for name, log, values in [
+            ("CORT_MASK_UNCOMP", DERIVED_LOG, [0, 127]),
+            ("SEG_UNCOMP", DERIVED_LOG, [0, 126, 127]),
+            ("TRAB_MASK_UNCOMP", DERIVED_LOG, [0, 127]),
+            ("UNCOMP", ORIGINAL_LOG, [-100, 2000]),
         ]
     ]
     monkeypatch.setattr(scanco2omids, "load_scanco", lambda path: volumes)
@@ -94,4 +108,6 @@ def test_all_images_in_one_folder(tmp_path, monkeypatch):
     }
     assert sorted(p.name for p in folder.glob("*.nii.gz")) == sorted(f"{n}.nii.gz" for n in expected)
     for name, image_type in expected.items():
-        assert json.loads((folder / f"{name}.json").read_text())["ImageType"] == image_type
+        main_json = json.loads((folder / f"{name}.json").read_text())
+        assert main_json["ImageType"] == image_type
+        assert main_json["ScancoHeader"]["processing_log"]["Patient Name"] == ""  # only in the patient JSON
