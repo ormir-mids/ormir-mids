@@ -3,7 +3,7 @@ import json
 import requests
 from pathlib import Path
 import zipfile
-from zenodo_get import zenodo_get
+from zenodo_get import download as zenodo_download
 
 
 def n_files_in_dir(directory):
@@ -47,8 +47,9 @@ def zenodo_download_and_extract(url, extract_dir):
 
     # Download using zenodo-get with proper arguments
     print(f"Downloading from {url}...")
-    args = ["-o", str(extract_dir), url]
-    zenodo_get(args)
+    # zenodo_download >= 3.0: md5=True only writes md5sums.txt (no download), called before download
+    zenodo_download(url, output_dir=extract_dir, md5=True)
+    zenodo_download(url, output_dir=extract_dir)
 
     # Look for zip files in the downloaded content
     zip_files = list(extract_dir.glob("*.zip"))

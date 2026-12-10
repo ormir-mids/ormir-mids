@@ -1,8 +1,8 @@
-import os
+from typing import Optional
 
 from ..converter_base.abstract_converter import Converter, RootConverter
 from ..utils.OMidsMedVolume import OMidsMedVolume as MedicalVolume
-from ..utils.headers import get_raw_tag_value, slice_volume_3d, get_modality
+from ..utils.headers import get_raw_tag_value, get_modality
 
 
 def _is_ct(med_volume: MedicalVolume):
@@ -20,12 +20,12 @@ def _is_ct(med_volume: MedicalVolume):
         return True
 
 
-def _test_ima_type(med_volume: MedicalVolume, ima_type: int):
+def _test_ima_type(med_volume: MedicalVolume, ima_type: str):
     """
     Test if the given MedicalVolume is of the given type.
     Args:
         med_volume (MedicalVolume): The MedicalVolume to test.
-        ima_type (int): The type to test (numeric value)
+        ima_type (str): The type to test, e.g. 'ORIGINAL' or 'DERIVED'
 
     Returns:
         bool: True if the MedicalVolume is of the given type, False otherwise.
@@ -42,6 +42,42 @@ def _test_ima_type(med_volume: MedicalVolume, ima_type: int):
     return False
 
 
+# Nominal isotropic voxel size (mm) of each HR-pQCT generation. The Scanco header names no scanner
+# model, so the voxel size is the only identifier; any other voxel size goes to the generic 'hrpqct'.
+_XCT_VOXEL_SIZE_MM = {'xcti': 0.082, 'xctii': 0.0607}
+# Relative tolerance: covers real deviations (0.08% for a 121.5 um export) and stays below 0.65%,
+# where the windows of 3 x 82 um and 4 x 60.7 um would start to overlap
+_XCT_VOXEL_SIZE_TOLERANCE = 0.005
+_XCT_MAX_BINNING = 4  # native voxel size and up to 4x larger (e.g. 121.4 um = 2 x 60.7 um)
+
+# Tokens in the AIM file name of the derived images (masks, segmentations) that are converted
+_SCANCO_DERIVED_TOKENS = ('CORT_MASK', 'TRAB_MASK', 'SEG')
+
+# ManufacturersModelName of each HR-pQCT folder: Scanco's "Scanner type" code is the same for both generations
+_XCT_MODEL_NAMES = {'xcti': 'XtremeCTI', 'xctii': 'XtremeCTII', 'hrpqct': 'HR-pQCT'}
+
+
+def _get_xct_generation(med_volume: MedicalVolume):
+    """
+    Get the HR-pQCT generation of the given MedicalVolume from its voxel size: the native voxel
+    size of one generation or an integer multiple of it (e.g. downsampled exports).
+    Temporary: a more reliable criterion is still needed.
+    Args:
+        med_volume (MedicalVolume): The MedicalVolume to test.
+
+    Returns:
+        str: 'xcti' (first generation, ~82 um), 'xctii' (second generation, ~61 um),
+             or 'hrpqct' if the voxel size matches neither or both.
+    """
+    matches = set()
+    for generation, voxel_size in _XCT_VOXEL_SIZE_MM.items():
+        for factor in range(1, _XCT_MAX_BINNING + 1):
+            nominal = factor * voxel_size
+            if all(abs(s - nominal) <= _XCT_VOXEL_SIZE_TOLERANCE * nominal for s in med_volume.pixel_spacing):
+                matches.add(generation)
+    return matches.pop() if len(matches) == 1 else 'hrpqct'
+
+
 def _get_image_indices(med_volume: MedicalVolume):
     """
     Get the indices for magnitude, phase, and reco for the given MedicalVolume.
@@ -54,6 +90,8 @@ def _get_image_indices(med_volume: MedicalVolume):
     ima_index = {'ct': [],
                  'pcct': [],
                  'cbct': [],
+                 'xcti': [],
+                 'xctii': [],
                  'hrpqct': []
                  }
 
@@ -71,7 +109,7 @@ def _get_image_indices(med_volume: MedicalVolume):
             _manufacturer = get_raw_tag_value(med_volume, '00080070')[0]
             _series_description = get_raw_tag_value(med_volume, '0008103E')[0]
             if 'SCANCO' in str(_manufacturer).upper():
-                ima_index['hrpqct'].append(i)
+                ima_index[_get_xct_generation(med_volume)].append(i)
             elif 'CBCT' in _series_description:
                  ima_index['cbct'].append(i)           
             else:
@@ -93,19 +131,19 @@ class CTConverterRoot(Converter):
 class CTConverter(Converter):
 
     @classmethod
-    def get_name(cls):
+    def get_name(cls) -> str:
         return 'Conventional_CT'
 
     @classmethod
-    def get_directory(cls):
+    def get_directory(cls) -> str:
         return 'ct'
 
     @classmethod
-    def get_suffix(cls):
+    def get_suffix(cls) -> str:
         return '_ct'
 
     @classmethod
-    def is_dataset_compatible(cls, med_volume: MedicalVolume):
+    def is_dataset_compatible(cls, med_volume: MedicalVolume) -> bool:
         if not _is_ct(med_volume):
             return False
     
@@ -206,7 +244,8 @@ class CBCTConverter(Converter):
 
 class ScancoConverter(Converter):
     """
-    Converter for Scanco HR-pQCT datasets.
+    Groups the Scanco HR-pQCT converters. Like CTConverterRoot, it writes nothing itself:
+    its children (_XCTConverter, below) set the folder and file name of each image.
     """
 
     @classmethod
@@ -214,44 +253,68 @@ class ScancoConverter(Converter):
         return "HRpQCT"
 
     @classmethod
-    def get_directory(cls):
-        return "ct"
-
-    @classmethod
-    def get_suffix(cls):
-        return '_hrpqct'
-
-    @classmethod
     def is_dataset_compatible(cls, med_volume: MedicalVolume):
         if not _is_ct(med_volume):
             return False
-            
-        if 'SCANCO' not in str(get_raw_tag_value(med_volume, '00080070')[0]).upper():
-             return False
-                    
-        return _test_ima_type(med_volume, "ORIGINAL")
+
+        return 'SCANCO' in str(get_raw_tag_value(med_volume, '00080070')[0]).upper()
+
+
+class _XCTConverter(Converter):
+    """
+    Shared code of the HR-pQCT converters registered at the end of this file; not in the tree itself.
+    Subclasses set:
+        _generation: 'xcti', 'xctii' or 'hrpqct': output folder and file suffix.
+        _derived_token: None for the image itself. For a derived AIM (mask, segmentation), the token in
+            its file name (e.g. 'CORT_MASK'), which also gives its desc- label (desc-cortmask).
+    Derived images are stored next to the image with their voxel values unchanged, until a standard
+    for derived HR-pQCT data exists.
+    """
+    _generation: str  # set by each subclass
+    _derived_token: Optional[str] = None
+
+    @classmethod
+    def get_name(cls):
+        return cls._generation.upper() + (f'_{cls._derived_token}' if cls._derived_token else '')
+
+    @classmethod
+    def get_directory(cls):
+        return cls._generation
+
+    @classmethod
+    def get_suffix(cls):
+        if cls._derived_token is None:
+            return f'_{cls._generation}'
+        return f"_desc-{cls._derived_token.replace('_', '').lower()}_{cls._generation}"
+
+    @classmethod
+    def is_dataset_compatible(cls, med_volume: MedicalVolume):
+        if _get_xct_generation(med_volume) != cls._generation:
+            return False
+
+        if cls._derived_token is None:
+            return _test_ima_type(med_volume, "ORIGINAL")
+
+        if not _test_ima_type(med_volume, "DERIVED"):
+            return False
+        # SeriesDescription holds the AIM file name, e.g. C0001592_CORT_MASK_UNCOMP
+        aim_name = str(get_raw_tag_value(med_volume, '0008103E')[0]).upper()
+        return f'_{cls._derived_token}_' in f'_{aim_name}_'
 
     @classmethod
     def convert_dataset(cls, med_volume: MedicalVolume):
-
-        indices = _get_image_indices(med_volume)
-        # med_volume = slice_volume_3d(med_volume, indices["hrpqct"])
-
-        # Standard DICOM tags
-        med_volume.omids_header["Modality"] = get_modality(med_volume)
-        med_volume.omids_header["XRayEnergy"] = get_raw_tag_value(med_volume, "00180060")[0]  # U peak (kV)
-        med_volume.omids_header["XRayExposureTime"] = get_raw_tag_value(med_volume, "00181150")[0]  # ms
-        med_volume.omids_header["XRayExposure"] = get_raw_tag_value(med_volume, "00181153")[0]  # μAs
-        med_volume.omids_header["ConvolutionKernel"] = get_raw_tag_value(med_volume, "00181210")[0]
-
-        # SCANCO rescale tags --> needed to calibrate image to BMD
-        med_volume.omids_header["RescaleIntercept"] = get_raw_tag_value(med_volume, "00281052")[0]
-        med_volume.omids_header["RescaleSlope"] = get_raw_tag_value(med_volume, "00281053")[0]
-        med_volume.omids_header["ScancoMuScaling"] = get_raw_tag_value(med_volume, "00291000")[0]  # (0029,1000) scaling info
-        med_volume.omids_header["ScancoDensitySlope"] = get_raw_tag_value(med_volume, "00291004")[0]  # (0029,1004) density slope
-        med_volume.omids_header["ScancoDensityIntercept"] = get_raw_tag_value(med_volume, "00291005")[0]  # (0029,1005) density intercept
-        med_volume.omids_header["ScancoMuWater"] = get_raw_tag_value(med_volume, "00291006")[0]  # (0029,1006) density factor
-
+        # The acquisition (KVP, ExposureTime, ...) and calibration fields come from the header; a mask has no
+        # acquisition (the fields are omitted) and identity calibrations, so its labels keep their values
+        header = med_volume.omids_header
+        header["ImageType"] = "ORIGINAL" if cls._derived_token is None else "DERIVED"
+        header["Modality"] = get_modality(med_volume)
+        header["ManufacturersModelName"] = _XCT_MODEL_NAMES[cls._generation]
+        try:
+            header["DeviceSerialNumber"] = get_raw_tag_value(med_volume, '00181000')[0]  # Scanner ID
+        except (KeyError, IndexError, TypeError):
+            pass  # not in the file: omitted
+        if "XRayExposure" in header:  # (0018,1153) under its DICOM keyword, in uAs
+            header["ExposureInuAs"] = header.pop("XRayExposure")
         return med_volume
 
 CTConverterRoot.set_parent(RootConverter)
@@ -259,3 +322,9 @@ ScancoConverter.set_parent(CTConverterRoot)
 CBCTConverter.set_parent(CTConverterRoot)
 PCCTConverter.set_parent(CTConverterRoot)
 CTConverter.set_parent(CTConverterRoot)
+
+# One converter per HR-pQCT folder and image kind: 3 folders x (image + 3 derived) = 12
+for _generation in (*_XCT_VOXEL_SIZE_MM, 'hrpqct'):
+    for _derived_token in (None, *_SCANCO_DERIVED_TOKENS):
+        type(f'{_generation.upper()}_{_derived_token or "IMAGE"}_Converter', (_XCTConverter,),
+             {'_generation': _generation, '_derived_token': _derived_token}).set_parent(ScancoConverter)

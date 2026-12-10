@@ -1,9 +1,25 @@
 import json
 import os
+from collections import namedtuple
+from pathlib import Path
 
+from py_aimio import read_image as read_scanco_image
 from voxel import DicomReader, DicomWriter, NiftiReader, NiftiWriter
+
 from ..utils import headers
 
+# Scanco files listed by scanco_files: image volumes only
+SCANCO_EXTENSIONS = (".aim", ".isq")
+
+
+# Convenience tuple to hold an image (numpy.ndarray) and metadata (dict).
+numpy_image_tuple = namedtuple("NumpyImageTuple", ["image", "metadata"])
+# file extensions compatible with aimio-py
+scanco_file_extensions = [".isq", ".aim", ".scv", ".gobj"]
+
+
+class UnsupportedScancoExtensionError(ValueError):
+    """Custom error raised when a Scanco file has an extension not handled by `read_scanco_file`."""
 
 def load_dicom(path, group_by = None):
     """
@@ -22,6 +38,45 @@ def load_dicom(path, group_by = None):
     for medical_volume in volume_list:
         setattr(medical_volume, 'path', path)
         new_volume = headers.dicom_volume_to_mids(medical_volume)
+        if group_by is not None:
+            new_volume = headers.group(new_volume, group_by)
+        out.append(new_volume)
+    return out
+
+
+def scanco_files(path):
+    """
+    Lists the Scanco AIM and ISQ files in a folder (not in its subfolders).
+
+    Parameters:
+        path (str or pathlib.Path): Path to the folder
+
+    Returns:
+        list: pathlib.Path of each file, sorted by file name
+    """
+    # VMS version suffixes (e.g. "scan.AIM;3") are read in place
+    return sorted(
+        f for f in Path(path).iterdir()
+        if f.is_file() and f.suffix.lower().split(";", 1)[0] in SCANCO_EXTENSIONS
+    )
+
+
+def load_scanco(path, group_by=None):
+    """
+    Loads all Scanco AIM and ISQ files in a folder (not in its subfolders).
+
+    Parameters:
+        path (str or pathlib.Path): Path to the folder
+        group_by (str): If not None, group the volumes by the specified header
+
+    Returns:
+        list: MedicalVolumes with ORMIR-MIDS headers, sorted by file name
+    """
+    from .scanco import read_scanco  # imported here: scanco imports this module
+
+    out = []
+    for scanco_file in scanco_files(path):
+        new_volume = read_scanco(scanco_file)
         if group_by is not None:
             new_volume = headers.group(new_volume, group_by)
         out.append(new_volume)
@@ -195,3 +250,38 @@ def find_omids(path, suffix):
                 found_files.append(os.path.join(root, f))
 
     return found_files
+
+def read_scanco_file(path, **kwargs):
+    """
+    Read a HR-pQCT (Scanco) AIM, ISQ, SCV, GOBJ image using the py_aimio library.
+
+    Parameters:
+        path (str or pathlib.Path): Path to the Scanco file to read. Strings
+            or path-like objects are accepted. VMS-style paths with a trailing
+            version suffix such as "scan.AIM;3" are supported.
+        **kwargs: Additional keyword arguments passed to read_scanco_image.
+
+    Returns:
+        NumpyImageTuple (tuple): A tuple-like object containing the loaded image array and its
+            associated metadata as (numpy.ndarray, dict).
+    """
+    # check if the input file path is a `Path` object, if not convert it to a `Path` object
+    if not isinstance(path, Path):
+        path = Path(path)
+
+    if not path.exists():
+        raise FileNotFoundError(f"Input file {path} does not exist.")
+
+    # Get the file extension and check if it's readable. VMS-style paths may carry
+    # a trailing version number (e.g. "scan.AIM;3"), so strip that off before matching.
+    # The file itself is opened using the original, unmodified path.
+    input_extension = path.suffix.lower().split(";", 1)[0]
+
+    if input_extension in scanco_file_extensions:
+        image, metadata = read_scanco_image(path, **kwargs)
+    else:
+        raise UnsupportedScancoExtensionError(
+            f"Input file {path} has an unsupported file extension. Supported extensions are: {scanco_file_extensions}"
+        )
+
+    return numpy_image_tuple(image, metadata)
