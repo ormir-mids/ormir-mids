@@ -1,6 +1,5 @@
 import os
 from abc import ABC, abstractmethod
-from typing import Optional
 from ..utils.OMidsMedVolume import OMidsMedVolume as MedicalVolume
 
 
@@ -31,12 +30,12 @@ class Converter(ABC):
 
     @classmethod
     @abstractmethod
-    def get_name(cls) -> str:
+    def get_name(cls):
         return 'Abstract converter'
 
     @classmethod
     @abstractmethod
-    def get_directory(cls) -> str:
+    def get_directory(cls):
         pass
 
     @classmethod
@@ -44,17 +43,17 @@ class Converter(ABC):
         return f'sub-{subject_id}' + (f'_ses-{session_id}' if session_id else '') + cls.get_suffix()
 
     @classmethod
-    def get_suffix(cls) -> str:
+    def get_suffix(cls):
         return ''
 
     @classmethod
     @abstractmethod
-    def is_dataset_compatible(cls, med_volume: MedicalVolume) -> bool:
+    def is_dataset_compatible(cls, med_volume: MedicalVolume):
         pass
 
     @classmethod
     @abstractmethod
-    def convert_dataset(cls, med_volume: MedicalVolume) -> Optional[MedicalVolume]:
+    def convert_dataset(cls, med_volume: MedicalVolume):
         pass
 
     @classmethod
