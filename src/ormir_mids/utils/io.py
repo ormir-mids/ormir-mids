@@ -8,7 +8,7 @@ from voxel import DicomReader, DicomWriter, NiftiReader, NiftiWriter
 
 from ..utils import headers
 
-# Scanco files read by load_scanco: image volumes only
+# Scanco files listed by scanco_files: image volumes only
 SCANCO_EXTENSIONS = (".aim", ".isq")
 
 
@@ -44,6 +44,23 @@ def load_dicom(path, group_by = None):
     return out
 
 
+def scanco_files(path):
+    """
+    Lists the Scanco AIM and ISQ files in a folder (not in its subfolders).
+
+    Parameters:
+        path (str or pathlib.Path): Path to the folder
+
+    Returns:
+        list: pathlib.Path of each file, sorted by file name
+    """
+    # VMS version suffixes (e.g. "scan.AIM;3") are read in place
+    return sorted(
+        f for f in Path(path).iterdir()
+        if f.is_file() and f.suffix.lower().split(";", 1)[0] in SCANCO_EXTENSIONS
+    )
+
+
 def load_scanco(path, group_by=None):
     """
     Loads all Scanco AIM and ISQ files in a folder (not in its subfolders).
@@ -55,17 +72,11 @@ def load_scanco(path, group_by=None):
     Returns:
         list: MedicalVolumes with ORMIR-MIDS headers, sorted by file name
     """
-    from .scanco import scanco_volume_to_mids  # imported here: scanco imports this module
-
-    # VMS version suffixes (e.g. "scan.AIM;3") are read in place
-    scanco_files = sorted(
-        f for f in Path(path).iterdir()
-        if f.is_file() and f.suffix.lower().split(";", 1)[0] in SCANCO_EXTENSIONS
-    )
+    from .scanco import read_scanco  # imported here: scanco imports this module
 
     out = []
-    for scanco_file in scanco_files:
-        new_volume = scanco_volume_to_mids(scanco_file)
+    for scanco_file in scanco_files(path):
+        new_volume = read_scanco(scanco_file)
         if group_by is not None:
             new_volume = headers.group(new_volume, group_by)
         out.append(new_volume)

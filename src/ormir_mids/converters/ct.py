@@ -53,35 +53,8 @@ _XCT_MAX_BINNING = 4  # native voxel size and up to 4x larger (e.g. 121.4 um = 2
 # Tokens in the AIM file name of the derived images (masks, segmentations) that are converted
 _SCANCO_DERIVED_TOKENS = ('CORT_MASK', 'TRAB_MASK', 'SEG')
 
-_NOT_AVAILABLE = 'n/a'  # ORMIR-MIDS marker of a missing value
-
-# Main JSON fields of the HR-pQCT images and the DICOM tag each one comes from, in DICOM units
-_XCT_JSON_FIELDS = {
-    'KVP': '00180060',
-    'ExposureTime': '00181150',
-    'XRayEnergy': '00180060',  # kV
-    'XRayExposureTime': '00181150',  # ms
-    'XRayExposure': '00181153',  # uAs
-    'ConvolutionKernel': '00181210',
-    # stored values -> HU
-    'RescaleIntercept': '00281052',
-    'RescaleSlope': '00281053',
-    # stored values -> BMD (mg HA/ccm): stored x ScancoDensitySlope / ScancoMuScaling + ScancoDensityIntercept
-    'ScancoMuScaling': '00291000',
-    'ScancoDensitySlope': '00291004',
-    'ScancoDensityIntercept': '00291005',
-    'ScancoMuWater': '00291006',
-}
-
-
-def _raw_value_or_na(med_volume: MedicalVolume, tag: str):
-    """
-    Get the value of a DICOM tag, or 'n/a' if the volume does not have it (e.g. the acquisition of a mask).
-    """
-    try:
-        return get_raw_tag_value(med_volume, tag)[0]
-    except (KeyError, IndexError, TypeError):
-        return _NOT_AVAILABLE
+# ManufacturersModelName of each HR-pQCT folder: Scanco's "Scanner type" code is the same for both generations
+_XCT_MODEL_NAMES = {'xcti': 'XtremeCTI', 'xctii': 'XtremeCTII', 'hrpqct': 'HR-pQCT'}
 
 
 def _get_xct_generation(med_volume: MedicalVolume):
@@ -330,13 +303,18 @@ class _XCTConverter(Converter):
 
     @classmethod
     def convert_dataset(cls, med_volume: MedicalVolume):
-        # Images and derived images get the same fields: a mask has no acquisition ('n/a') and identity
-        # calibrations (slope 1, intercept 0), so its labels keep their values
-        med_volume.omids_header["ImageType"] = "ORIGINAL" if cls._derived_token is None else "DERIVED"
-        med_volume.omids_header["Modality"] = get_modality(med_volume)
-        # all read before any is written: a written 'n/a' would be read back as ['n', 'a'] (split at '/')
-        fields = {name: _raw_value_or_na(med_volume, tag) for name, tag in _XCT_JSON_FIELDS.items()}
-        med_volume.omids_header.update(fields)
+        # The acquisition (KVP, ExposureTime, ...) and calibration fields come from the header; a mask has no
+        # acquisition (the fields are omitted) and identity calibrations, so its labels keep their values
+        header = med_volume.omids_header
+        header["ImageType"] = "ORIGINAL" if cls._derived_token is None else "DERIVED"
+        header["Modality"] = get_modality(med_volume)
+        header["ManufacturersModelName"] = _XCT_MODEL_NAMES[cls._generation]
+        try:
+            header["DeviceSerialNumber"] = get_raw_tag_value(med_volume, '00181000')[0]  # Scanner ID
+        except (KeyError, IndexError, TypeError):
+            pass  # not in the file: omitted
+        if "XRayExposure" in header:  # (0018,1153) under its DICOM keyword, in uAs
+            header["ExposureInuAs"] = header.pop("XRayExposure")
         return med_volume
 
 CTConverterRoot.set_parent(RootConverter)

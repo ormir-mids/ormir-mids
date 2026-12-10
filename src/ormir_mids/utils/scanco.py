@@ -6,11 +6,13 @@ ones included), split by separate_headers, so the CT converters, save_omids and 
 alike. Voxel values are never changed: HU and BMD come from the rescale tags. The complete file header, which
 DICOM tags cannot hold, is kept as a dict in the main JSON ("ScancoHeader").
 """
+import re
 from pathlib import Path
 
 import numpy as np
 from py_aimio import image_info
 
+from ..converters.ct import ScancoConverter
 from .headers import separate_headers
 from .io import read_scanco_file
 from .OMidsMedVolume import OMidsMedVolume as MedicalVolume
@@ -53,6 +55,8 @@ _SCANCO_FIELDS = {
 # Patient values: kept in the patient header only and blanked elsewhere, as separate_headers does for DICOM
 _PATIENT_LOG_KEYS = ('Patient Name', 'Index Patient')
 _PATIENT_ISQ_KEYS = ('name', 'patient_index')
+
+_LOG_BOOLEANS = {'True': True, 'False': False}
 
 # Tags copied from a single field: field, tag, VR, conversion to DICOM units
 _ACQUISITION_TAGS = (
@@ -119,7 +123,7 @@ def _scanco_affine(meta):
         meta (dict): Scanco metadata, as returned by read_scanco_file
 
     Returns:
-        np.ndarray: a 4x4 RAS+ affine matrix, in millimeters
+        np.ndarray: a 4x4 RAS+ affine matrix, in millimeters, for an array with axes (y, x, z)
     """
     spacing = np.asarray(meta["spacing"], dtype=float)
     origin = np.asarray(meta["origin"], dtype=float)
@@ -131,7 +135,8 @@ def _scanco_affine(meta):
     affine[:3, :3] = direction @ np.diag(spacing)
     affine[:3, 3] = origin
     affine[:2] = -affine[:2]  # LPS+ -> RAS+, as voxel's MedicalVolume.from_sitk
-    return affine
+    # array axes (y, x, z): rows, columns and slices, as voxel's DicomReader returns Scanco's DICOM export
+    return affine[:, [1, 0, 2, 3]]
 
 
 def _scanco_fields(meta):
@@ -151,6 +156,12 @@ def _scanco_fields(meta):
         if value is not None and value != '':
             fields[name] = value
     return fields
+
+
+def _file_name(path):
+    """ The file name of a path from the Scanco system, without its folders, which can contain the patient index
+    (e.g. "dk0:[microct.data.00000183.00001636]c0001592.isq" -> "c0001592.isq") """
+    return re.split(r'[\]/\\]', str(path).strip())[-1]
 
 
 def _ds(value):
@@ -205,7 +216,7 @@ def _scanco_dicom_header(fields, path):
         header['00181000'] = _element('LO', str(fields['scanner_id']))  # DeviceSerialNumber
     if 'original_file' in fields:
         header['00190010'] = _element('LO', 'SCANCO scan parameters')  # private creator of (0019,10xx)
-        header['00191005'] = _element('ST', str(fields['original_file']))
+        header['00191005'] = _element('ST', _file_name(fields['original_file']))
 
     if is_derived:
         # Labels have no calibration: identity functions, so HU and BMD equal the stored labels
@@ -242,7 +253,7 @@ def _geometry_tags(affine, shape, dtype):
 
     Parameters:
         affine (np.ndarray): the RAS+ affine of the volume
-        shape (tuple): the shape of the volume (x, y, z)
+        shape (tuple): the shape of the volume (rows, columns, slices)
         dtype (np.dtype): the data type of the volume
 
     Returns:
@@ -276,17 +287,32 @@ def _geometry_tags(affine, shape, dtype):
     }
 
 
-def _blank_patient_line(line):
-    """ A processing log line without its patient value """
+def _raw_log_line(line):
+    """ A processing log line without its patient value, and with the original file name only """
     for key in _PATIENT_LOG_KEYS:
         if line.startswith(key):
             return key
+    original_file = re.match(r'(Original file\s+)(.+)$', line)
+    if original_file:
+        return original_file.group(1) + _file_name(original_file.group(2))
     return line
 
 
+def _log_entry(key, value):
+    """ A parsed processing log entry: patient values blanked, the original file name only, booleans as
+    booleans and the key without a trailing colon (e.g. "Procedure:") """
+    if key in _PATIENT_LOG_KEYS:
+        value = ''
+    elif key == 'Original file':
+        value = _file_name(value)
+    elif isinstance(value, str):
+        value = _LOG_BOOLEANS.get(value.strip(), value)
+    return key.rstrip(':'), value
+
+
 def _scanco_header(meta, path):
-    """ The complete aimio-py header, which DICOM tags cannot hold: JSON-safe, with the file name instead of
-    the local path, and with the patient values blanked (they are in the patient header)
+    """ The complete aimio-py header, which DICOM tags cannot hold: JSON-safe, with file names instead of
+    paths, and with the patient values blanked (they are in the patient header)
 
     Parameters:
         meta (dict): Scanco metadata, as returned by read_scanco_file
@@ -301,11 +327,11 @@ def _scanco_header(meta, path):
     if _is_aim_meta(meta):
         log = meta.get('processing_log')
         if isinstance(log, dict):
-            source['processing_log'] = {k: ('' if k in _PATIENT_LOG_KEYS else v) for k, v in log.items()}
+            source['processing_log'] = dict(_log_entry(k, v) for k, v in log.items())
         # aimio-py rebuilds processing_log_raw from the parsed log, which keeps one value per key
         # (e.g. only the last "Minimum data value"): the original text is kept instead, line by line
         raw_log = image_info(str(path)).get('processing_log', '')
-        source['processing_log_raw'] = [_blank_patient_line(line.rstrip()) for line in str(raw_log).splitlines()]
+        source['processing_log_raw'] = [_raw_log_line(line.rstrip()) for line in str(raw_log).splitlines()]
     else:
         for key in _PATIENT_ISQ_KEYS:
             if key in source:
@@ -313,9 +339,10 @@ def _scanco_header(meta, path):
     return jsonable(source)
 
 
-def scanco_volume_to_mids(path):
+def read_scanco(path):
     """
     Reads a Scanco AIM or ISQ file into an ORMIR-MIDS medical volume, with the voxel values as stored in the file.
+    The array axes are (y, x, z): rows, columns and slices, as for Scanco's DICOM export read with load_dicom.
 
     Parameters:
         path (str or pathlib.Path): Path to the Scanco file. VMS version suffixes (e.g. "scan.AIM;3") are supported.
@@ -325,7 +352,7 @@ def scanco_volume_to_mids(path):
             patient_header, extra_header and meta_header populated.
     """
     image, meta = read_scanco_file(path)
-    med_volume = MedicalVolume(np.transpose(image, (2, 1, 0)), _scanco_affine(meta))  # (z,y,x) -> (x,y,z)
+    med_volume = MedicalVolume(np.transpose(image, (1, 2, 0)), _scanco_affine(meta))  # (z,y,x) -> (y,x,z)
     med_volume.path = str(path)
 
     raw_header = _scanco_dicom_header(_scanco_fields(meta), path)
@@ -341,3 +368,20 @@ def scanco_volume_to_mids(path):
         '00020010': _element('UI', _EXPLICIT_VR_LITTLE_ENDIAN),  # TransferSyntaxUID
     }
     return med_volume
+
+
+def convert_volume(med_volume):
+    """
+    Converts a volume read by read_scanco with the Scanco converters compatible with it. Nothing is written.
+
+    Parameters:
+        med_volume (MedicalVolume): the volume to convert
+
+    Yields:
+        tuple: (converter class, converted volume) for each compatible converter
+    """
+    if not ScancoConverter.is_dataset_compatible(med_volume):
+        return
+    for converter_class in ScancoConverter.get_children():
+        if converter_class.is_dataset_compatible(med_volume):
+            yield converter_class, converter_class.convert_dataset(med_volume)

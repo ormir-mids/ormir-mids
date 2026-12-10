@@ -23,7 +23,7 @@ from ormir_mids.utils.io import (
     scanco_file_extensions,
 )
 from ormir_mids.utils.OMidsMedVolume import OMidsMedVolume
-from ormir_mids.utils.scanco import _scanco_affine, jsonable, scanco_volume_to_mids
+from ormir_mids.utils.scanco import _scanco_affine, jsonable, read_scanco
 
 
 @pytest.fixture(scope="session")
@@ -249,11 +249,11 @@ def first_scanco_image_path(scanco_raw_data_dir):
     return candidates[0]
 
 
-# --- scanco_volume_to_mids: DICOM-like header, full file header, geometry ----------------
+# --- read_scanco: DICOM-like header, full file header, geometry ----------------
 #
 # Metadata below mirrors real py_aimio output (captured by reading actual .AIM/.ISQ files),
 # with patient-identifying values replaced by fakes. Two real-world quirks are preserved
-# deliberately, since they drive behavior in scanco_volume_to_mids:
+# deliberately, since they drive behavior in read_scanco:
 #   - AIM nests most fields under processing_log; ISQ has them flat.
 #   - AIM's spacing is in millimeters; ISQ's is in micrometers (unconverted by py_aimio).
 
@@ -398,25 +398,27 @@ def _load_scanco_volume(meta, filename, array=None):
     raw_log = {"processing_log": meta.get("processing_log_raw", "")}
     with mock.patch("ormir_mids.utils.scanco.read_scanco_file", return_value=(array, meta)), \
             mock.patch("ormir_mids.utils.scanco.image_info", return_value=raw_log):
-        return scanco_volume_to_mids(filename), array
+        return read_scanco(filename), array
 
 
-def test_scanco_volume_to_mids_transposes_without_flipping():
-    """volume[i,j,k] (x,y,z) must equal array[k,j,i] (z,y,x): a pure axis permutation, no reversal."""
+def test_read_scanco_transposes_without_flipping():
+    """volume[j,i,k] (y,x,z: rows, columns, slices, as load_dicom returns Scanco's DICOM export) must equal
+    array[k,j,i] (z,y,x): a pure axis permutation, no reversal."""
     med_volume, array = _load_scanco_volume(_aim_meta(), "scan.AIM")
-    assert med_volume.volume.shape == (4, 3, 2)
+    assert med_volume.volume.shape == (3, 4, 2)
     for i in range(4):
         for j in range(3):
             for k in range(2):
-                assert med_volume.volume[i, j, k] == array[k, j, i]
+                assert med_volume.volume[j, i, k] == array[k, j, i]
 
 
 def test_scanco_affine_aim_millimeters_lps_to_ras():
     """AIM geometry is already in millimeters. py_aimio gives it in LPS+ (as ITK), pyvoxel's affine is
-    RAS+: x and y change sign, as in voxel's MedicalVolume.from_sitk."""
+    RAS+: x and y change sign, as in voxel's MedicalVolume.from_sitk. Array axis 0 is y, axis 1 is x."""
     meta = _aim_meta()
     affine = _scanco_affine(meta)
-    np.testing.assert_allclose(np.diag(affine)[:3], np.array(meta["spacing"]) * [-1, -1, 1])
+    sx, sy, sz = meta["spacing"]
+    np.testing.assert_allclose(affine[:3, :3], [[0, -sx, 0], [-sy, 0, 0], [0, 0, sz]])
     np.testing.assert_allclose(affine[:3, 3], np.array(meta["origin"]) * [-1, -1, 1])
 
 
@@ -425,12 +427,12 @@ def test_scanco_affine_isq_micrometers_converted_to_millimeters():
     Without conversion the affine would be 1000x too large."""
     meta = _isq_meta()
     affine = _scanco_affine(meta)
-    expected_spacing_mm = np.array(meta["spacing"]) * 1e-3
-    np.testing.assert_allclose(np.abs(np.diag(affine)[:3]), expected_spacing_mm)
-    assert abs(np.diag(affine)[0]) < 1.0  # ~0.0344 mm, not ~34.4
+    expected_spacing_mm = np.array(meta["spacing"])[[1, 0, 2]] * 1e-3  # array axes (y, x, z)
+    np.testing.assert_allclose(np.linalg.norm(affine[:3, :3], axis=0), expected_spacing_mm)
+    assert np.linalg.norm(affine[:3, 0]) < 1.0  # ~0.0344 mm, not ~34.4
 
 
-def test_scanco_volume_to_mids_aim_header():
+def test_read_scanco_aim_header():
     """Named tags as the DICOM reader stores Scanco DICOM, in DICOM units; patient values only in the patient
     header; everything else as DICOM tags (Scanco's private ones included) or in the full file header."""
     med_volume, _ = _load_scanco_volume(_aim_meta(), "IMG1237.AIM")
@@ -462,7 +464,7 @@ def test_scanco_volume_to_mids_aim_header():
     assert extra["00081090"]["Value"] == ["9"]  # ManufacturerModelName: Scanner type
     assert extra["00181000"]["Value"] == ["3401"]  # DeviceSerialNumber: Scanner ID
     assert extra["00200011"]["Value"] == extra["00200012"]["Value"] == [5697]  # Index Measurement
-    assert extra["00191005"]["Value"] == ["dk0:[xtremect2.data.00001237.00005697]d0005679.isq;"]
+    assert extra["00191005"]["Value"] == ["d0005679.isq;"]  # file name only: the folders hold the patient index
     assert extra["00291001"]["Value"] == ["68 kVp, BH: 200 mg HA/ccm, Scaling 8192, 0.2 CU"]
     json.dumps(extra)
     assert med_volume.meta_header["00020002"]["Value"] == ["1.2.840.10008.5.1.4.1.1.2"]  # CT Image Storage
@@ -473,13 +475,31 @@ def test_scanco_volume_to_mids_aim_header():
     assert scanco_header["element_size"] == [0.0607, 0.0607, 0.0607]
     assert scanco_header["processing_log"]["Patient Name"] == scanco_header["processing_log"]["Index Patient"] == ""
     assert scanco_header["processing_log"]["Original Creation-Date"] == "14-SEP-2016 15:27:12.18"
+    assert scanco_header["processing_log"]["Original file"] == "d0005679.isq;"
     raw_log = scanco_header["processing_log_raw"]
     assert "Patient Name" in raw_log and not any("DBQ_152" in line for line in raw_log)
+    assert "Original file                 d0005679.isq;" in raw_log
+    assert not any("00001237" in line for line in raw_log)  # the patient index, in the original file's folders
     assert "Energy [V]                                      68000" in raw_log
     json.dumps(scanco_header)
 
 
-def test_scanco_volume_to_mids_isq_header():
+def test_read_scanco_log_booleans_and_keys():
+    """The parsed log stores booleans as booleans and keys without their colon; the raw log keeps the text."""
+    meta = _aim_meta()
+    meta["processing_log"] = {**meta["processing_log"], "Procedure:": "D3P_Multiply_Volumes()",
+                              "Common Region only": "True", "Cutborder": "False"}
+    meta["processing_log_raw"] = dict_to_log(meta["processing_log"])
+    med_volume, _ = _load_scanco_volume(meta, "IMG1237.AIM")
+
+    scanco_header = med_volume.omids_header["ScancoHeader"]
+    log = scanco_header["processing_log"]
+    assert log["Procedure"] == "D3P_Multiply_Volumes()" and "Procedure:" not in log
+    assert log["Common Region only"] is True and log["Cutborder"] is False
+    assert any(line.startswith("Procedure:") for line in scanco_header["processing_log_raw"])
+
+
+def test_read_scanco_isq_header():
     meta = _isq_meta()
     med_volume, _ = _load_scanco_volume(meta, "C0004378.ISQ")
     header = med_volume.omids_header
@@ -504,7 +524,7 @@ def test_scanco_volume_to_mids_isq_header():
     json.dumps(scanco_header)
 
 
-def test_scanco_volume_to_mids_mask_identity_calibration():
+def test_read_scanco_mask_identity_calibration():
     """A mask's log has no acquisition and no calibration: identity rescales, so HU and BMD equal the labels."""
     labels = np.zeros(_AIM_ARRAY_SHAPE, dtype=np.int8)
     labels[0, 1, 2] = 127
@@ -514,7 +534,7 @@ def test_scanco_volume_to_mids_mask_identity_calibration():
     assert header["ImageTypeSiemens"] == "DERIVED/SECONDARY/AXIAL"
     assert (header["RescaleSlope"], header["RescaleIntercept"]) == (1.0, 0.0)
     assert (header["ScancoMuScaling"], header["ScancoDensitySlope"], header["ScancoDensityIntercept"]) == (1, 1.0, 0.0)
-    assert "KVP" not in header and "ScancoMuWater" not in header  # the converter writes 'n/a'
+    assert "KVP" not in header and "ScancoMuWater" not in header  # no acquisition: omitted
     assert med_volume.extra_header["00291101"]["Value"] == ["[object]"]  # Parameter units, as in the log
     assert med_volume.volume.dtype == np.int8  # values and type as stored
     assert med_volume.extra_header["00280100"]["Value"] == [8]  # BitsAllocated follows the data
