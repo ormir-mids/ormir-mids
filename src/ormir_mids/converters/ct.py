@@ -41,41 +41,30 @@ def _test_ima_type(med_volume: MedicalVolume, ima_type: str):
         return True
     return False
 
-
-# Nominal isotropic voxel size (mm) of each HR-pQCT generation. The Scanco header names no scanner
-# model, so the voxel size is the only identifier; any other voxel size goes to the generic 'hrpqct'.
-_XCT_VOXEL_SIZE_MM = {'xcti': 0.082, 'xctii': 0.0607}
-# Relative tolerance: covers real deviations (0.08% for a 121.5 um export) and stays below 0.65%,
-# where the windows of 3 x 82 um and 4 x 60.7 um would start to overlap
-_XCT_VOXEL_SIZE_TOLERANCE = 0.005
-_XCT_MAX_BINNING = 4  # native voxel size and up to 4x larger (e.g. 121.4 um = 2 x 60.7 um)
-
 # Tokens in the AIM file name of the derived images (masks, segmentations) that are converted
 _SCANCO_DERIVED_TOKENS = ('CORT_MASK', 'TRAB_MASK', 'SEG')
 
 # ManufacturersModelName of each HR-pQCT folder: Scanco's "Scanner type" code is the same for both generations
 _XCT_MODEL_NAMES = {'xcti': 'XtremeCTI', 'xctii': 'XtremeCTII', 'hrpqct': 'HR-pQCT'}
+# Scanner ID (DeviceSerialNumber) of the first XtremeCT II: lower IDs are XtremeCT I scanners
+_XCT_II_FIRST_SCANNER_ID = 3400
 
 
 def _get_xct_generation(med_volume: MedicalVolume):
     """
-    Get the HR-pQCT generation of the given MedicalVolume from its voxel size: the native voxel
-    size of one generation or an integer multiple of it (e.g. downsampled exports).
-    Temporary: a more reliable criterion is still needed.
+    Get the HR-pQCT generation of the given MedicalVolume from its Scanner ID (DeviceSerialNumber).
     Args:
         med_volume (MedicalVolume): The MedicalVolume to test.
 
     Returns:
-        str: 'xcti' (first generation, ~82 um), 'xctii' (second generation, ~61 um),
-             or 'hrpqct' if the voxel size matches neither or both.
+        str: 'xcti' (first generation, Scanner ID below 3400), 'xctii' (second generation, 3400 and above),
+             or 'hrpqct' if the Scanner ID is missing or not a number.
     """
-    matches = set()
-    for generation, voxel_size in _XCT_VOXEL_SIZE_MM.items():
-        for factor in range(1, _XCT_MAX_BINNING + 1):
-            nominal = factor * voxel_size
-            if all(abs(s - nominal) <= _XCT_VOXEL_SIZE_TOLERANCE * nominal for s in med_volume.pixel_spacing):
-                matches.add(generation)
-    return matches.pop() if len(matches) == 1 else 'hrpqct'
+    try:
+        scanner_id = int(get_raw_tag_value(med_volume, '00181000')[0])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 'hrpqct'
+    return 'xcti' if scanner_id < _XCT_II_FIRST_SCANNER_ID else 'xctii'
 
 
 def _get_image_indices(med_volume: MedicalVolume):
@@ -324,7 +313,7 @@ PCCTConverter.set_parent(CTConverterRoot)
 CTConverter.set_parent(CTConverterRoot)
 
 # One converter per HR-pQCT folder and image kind: 3 folders x (image + 3 derived) = 12
-for _generation in (*_XCT_VOXEL_SIZE_MM, 'hrpqct'):
+for _generation in _XCT_MODEL_NAMES:
     for _derived_token in (None, *_SCANCO_DERIVED_TOKENS):
         type(f'{_generation.upper()}_{_derived_token or "IMAGE"}_Converter', (_XCTConverter,),
              {'_generation': _generation, '_derived_token': _derived_token}).set_parent(ScancoConverter)

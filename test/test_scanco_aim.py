@@ -38,21 +38,20 @@ def _make_volume(file_name, voxel_size_mm, log, values):
         return ormir_mids.read_scanco(f"/data/00001636/{file_name}"), array
 
 
-@pytest.mark.parametrize("voxel_size, folder", [
-    (0.082, "xcti"), (0.164, "xcti"),
-    (0.0607, "xctii"), (0.1215, "xctii"),  # 0.1215: 2x downsampled export, like the QC1 phantom DICOM
-    (0.246, "xcti"), (0.2428, "xctii"),  # 3 x 82 and 4 x 60.7 um, distinct at 0.5%
-    (0.1, "hrpqct"), (0.07, "hrpqct"),
+@pytest.mark.parametrize("scanner_id, folder", [
+    (3399, "xcti"), (3400, "xctii"), (3413, "xctii"),  # the voxel size (60.7 um) plays no part
+    (None, "hrpqct"),  # no Scanner ID in the file
 ])
-def test_original_folder_from_voxel_size(voxel_size, folder):
-    med_volume, _ = _make_volume("C0001592_UNCOMP.AIM", voxel_size, ORIGINAL_LOG, [-100, 2000])
+def test_original_folder_from_scanner_id(scanner_id, folder):
+    log = {k: v for k, v in {**ORIGINAL_LOG, "Scanner ID": scanner_id}.items() if v is not None}
+    med_volume, _ = _make_volume("C0001592_UNCOMP.AIM", 0.0607, log, [-100, 2000])
     ((writer, converted),) = convert_volume(med_volume)
     assert writer.get_directory() == folder
     assert writer.get_file_name("anon") == f"sub-anon_{folder}"
     header = converted.omids_header
     assert header["ImageType"] == "ORIGINAL"
     assert header["ManufacturersModelName"] == {"xcti": "XtremeCTI", "xctii": "XtremeCTII", "hrpqct": "HR-pQCT"}[folder]
-    assert header["DeviceSerialNumber"] == "3413"
+    assert header.get("DeviceSerialNumber") == (None if scanner_id is None else str(scanner_id))
     # DICOM keywords and units: kV, ms, uAs (1470 uA x 43 ms)
     assert (header["KVP"], header["ExposureTime"], header["ExposureInuAs"]) == (68.0, 43, 63)
     assert not {"XRayEnergy", "XRayExposureTime", "XRayExposure"} & set(header)
